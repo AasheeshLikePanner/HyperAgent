@@ -16,7 +16,7 @@ jobs:
           - name: upstream
             ref: a7ec1f45e2f7b99ea505218b0516d156da7597b5
           - name: candidate
-            ref: b79d69b8e982f62e260e86188fc370283c152705
+            ref: be053e057cb658ff19e1405797df63f481a40770
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
