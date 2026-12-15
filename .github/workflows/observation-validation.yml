@@ -16,7 +16,7 @@ jobs:
           - name: upstream
             ref: a7ec1f45e2f7b99ea505218b0516d156da7597b5
           - name: candidate
-            ref: 2b87e430e62e6130a9e22e44ba61673ae7e5eac6
+            ref: b79d69b8e982f62e260e86188fc370283c152705
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -39,12 +39,24 @@ jobs:
       - name: Existing lint
         if: always() && steps.install.outcome == 'success'
         run: yarn lint
+      - name: Targeted lint
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          paths=(src/context-providers/a11y-dom/build-maps.ts src/context-providers/a11y-dom/scrollable-detection.ts src/context-providers/a11y-dom/dom-cache.ts src/context-providers/a11y-dom/index.ts src/agent/shared/dom-capture.ts)
+          if test -f src/context-providers/a11y-dom/observation-cdp.ts; then paths+=(src/context-providers/a11y-dom/observation-cdp.ts); fi
+          yarn eslint "${paths[@]}"
       - name: Existing test suite
         if: always() && steps.install.outcome == 'success'
         run: yarn test --runInBand
       - name: Observation regression tests
         if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
         run: node --test scripts/observation-concurrency.test.mjs scripts/dom-cache-concurrency.test.mjs
+      - name: Real Chromium provider integration
+        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROMIUM_PATH"
+          node --test scripts/observation-provider.test.mjs
       - name: Real Chromium synthetic benchmark
         if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
         run: |
