@@ -135,9 +135,9 @@ export async function captureDOMState(
         const domDuration = performance.now() - domFetchStart;
         logPerf(debug, `[Perf][captureDOMState] success (attempt ${attempt + 1})`, domFetchStart);
         
-        // If we were streaming, update the full string in the snapshot
+        // Do not mutate a snapshot shared with another observation.
         if (attemptAggregator?.hasContent()) {
-          snapshot.domState = attemptAggregator.toString();
+          return { ...snapshot, domState: attemptAggregator.toString() };
         }
         
         return snapshot;

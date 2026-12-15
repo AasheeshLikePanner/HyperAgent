@@ -8,60 +8,9 @@ import {
   BackendIdMaps,
   EncodedId,
   IframeInfo,
-  DOMRect,
 } from "./types";
 import { createEncodedId } from "./utils";
-
-async function annotateIframeBoundingBoxes(
-  session: CDPSession,
-  frameMap: Map<number, IframeInfo>,
-  debug: boolean
-): Promise<void> {
-  if (!frameMap.size) {
-    return;
-  }
-
-  for (const [frameIndex, frameInfo] of frameMap.entries()) {
-    if (!frameInfo.iframeBackendNodeId) continue;
-    try {
-      const response = await session.send<{
-        model: {
-          content?: number[];
-        };
-      }>("DOM.getBoxModel", {
-        backendNodeId: frameInfo.iframeBackendNodeId,
-      });
-      const content = response?.model?.content;
-      if (!content || content.length < 8) continue;
-
-      const xs = [content[0], content[2], content[4], content[6]];
-      const ys = [content[1], content[3], content[5], content[7]];
-      const left = Math.min(...xs);
-      const right = Math.max(...xs);
-      const top = Math.min(...ys);
-      const bottom = Math.max(...ys);
-      const rect: DOMRect = {
-        x: left,
-        y: top,
-        left,
-        top,
-        right,
-        bottom,
-        width: right - left,
-        height: bottom - top,
-      };
-      frameInfo.absoluteBoundingBox = rect;
-    } catch {
-      // error just means it's out of viewport
-      // if (debug) {
-      //   console.warn(
-      //     `[DOM] Failed to compute bounding box for frame ${frameIndex}:`,
-      //     error
-      //   );
-      // }
-    }
-  }
-}
+import { annotateIframeBoundingBoxes, assertObservationSessionHealthy } from "./observation-cdp";
 
 /**
  * Join XPath segments
@@ -113,6 +62,7 @@ export async function buildBackendIdMaps(
   pierce = true // Default true for main frame, false for OOPIF to avoid capturing transient nested frames
 ): Promise<BackendIdMaps> {
   try {
+    assertObservationSessionHealthy(session);
     // Step 1: Get full DOM tree from CDP
     // pierce=true: traverses into same-origin iframes (main frame needs this)
     // pierce=false: stops at iframe boundaries (OOPIF processing - nested OOPIFs have their own sessions)
@@ -352,7 +302,7 @@ export async function buildBackendIdMaps(
       }
     }
 
-    await annotateIframeBoundingBoxes(session, frameMap, debug);
+    await annotateIframeBoundingBoxes(session, frameMap);
 
     return {
       tagNameMap,
@@ -363,12 +313,6 @@ export async function buildBackendIdMaps(
     };
   } catch (error) {
     console.error("Error building backend ID maps:", error);
-    return {
-      tagNameMap: {},
-      xpathMap: {},
-      accessibleNameMap: {},
-      backendNodeMap: {},
-      frameMap: new Map(),
-    };
+    throw error;
   }
 }

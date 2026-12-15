@@ -21,16 +21,14 @@ import {
 } from "./types";
 import { buildBackendIdMaps } from "./build-maps";
 import { buildHierarchicalTree } from "./build-tree";
-import {
-  injectScrollableDetection,
-  findScrollableElementIds,
-} from "./scrollable-detection";
+import { findScrollableElementIds } from "./scrollable-detection";
 import { injectBoundingBoxScriptSession } from "./bounding-box-batch";
 import { hasInteractiveElements, createDOMFallbackNodes } from "./utils";
 import { renderA11yOverlay } from "./visual-overlay";
 import { getCDPClient, getOrCreateFrameContextManager } from "@/cdp";
 import type { CDPClient, CDPSession } from "@/cdp";
 import { domSnapshotCache } from "./dom-cache";
+import { assertObservationSessionHealthy, ObservationSessionTimeoutError } from "./observation-cdp";
 import { PerformanceTracker } from "./performance";
 import { getDebugOptions } from "@/debug/options";
 
@@ -633,6 +631,7 @@ async function fetchIframeAXTrees(
         debugInfo: oopifDebugInfo,
       };
     } catch (error) {
+      if (error instanceof ObservationSessionTimeoutError) throw error;
       console.warn(
         `[A11y] Failed to process OOPIF frame ${frameIndex} (${url}):`,
         (error as Error).message || error
@@ -713,6 +712,7 @@ async function collectCrossOriginFrameData({
     return;
   }
 
+  assertObservationSessionHealthy(session);
   await Promise.all([
     session.send("DOM.enable").catch(() => {}),
     session.send("Accessibility.enable").catch(() => {}),
@@ -933,24 +933,23 @@ export async function getA11yDOM(
     }
   };
 
-  const canUseCache = options?.useCache && !enableVisualMode;
+  // Streaming consumers must receive frame chunks, not a silent cache hit.
+  const canUseCache = options?.useCache && !enableVisualMode && !options?.onFrameChunk;
   const onFrameChunk = options?.onFrameChunk;
   if (canUseCache) {
     const cached = domSnapshotCache.get(page);
     if (cached) {
       tracker?.mark("cacheHit");
       await hydrateFrameContextFromSnapshot(page, cached, debug);
-      return cached;
+      if (domSnapshotCache.get(page) === cached) return cached;
     }
   }
 
-  try {
-    // Step 1: Inject scripts into the main frame
-    await timeAsync("injectScrollableDetection", () =>
-      injectScrollableDetection(page)
-    );
+  const captureToken = domSnapshotCache.beginCapture(page);
 
-    // Step 2: Create CDP session for main frame
+  try {
+    // The scrollable scan runs in a CDP isolated world; no page-world injection.
+    // Create CDP session for main frame.
     const cdpClient = await getCDPClient(page);
     const frameContextManager = getOrCreateFrameContextManager(cdpClient);
     frameContextManager.setDebug(debug);
@@ -965,6 +964,7 @@ export async function getA11yDOM(
     const client = await timeAsync("acquireDomSession", () =>
       cdpClient.acquireSession("dom")
     );
+    assertObservationSessionHealthy(client);
 
     await timeAsync("Accessibility.enable", () =>
       client.send("Accessibility.enable")
@@ -1211,8 +1211,10 @@ export async function getA11yDOM(
       ...(enableVisualMode && { boundingBoxMap, visualOverlay }),
     };
 
-    if (canUseCache) {
-      domSnapshotCache.set(page, snapshot);
+    if (!domSnapshotCache.isCurrent(page, captureToken)) {
+      throw new Error("DOM capture invalidated while extracting accessibility tree");
+    }
+    if (canUseCache && domSnapshotCache.publish(page, captureToken, snapshot) === "stored") {
       tracker?.mark("cacheStore");
     }
 
@@ -1233,6 +1235,10 @@ export async function getA11yDOM(
 
     return snapshot;
   } catch (error) {
+    if (error instanceof ObservationSessionTimeoutError) {
+      domSnapshotCache.invalidate(page);
+      throw error;
+    }
     console.error("Error extracting accessibility tree:", error);
     if (error instanceof Error) {
       console.error("Error details:", {

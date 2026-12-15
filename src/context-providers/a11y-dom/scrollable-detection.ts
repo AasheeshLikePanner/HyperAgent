@@ -5,6 +5,7 @@
 
 import type { Page, Frame } from 'playwright-core';
 import type { CDPSession } from '@/cdp';
+import { resolveScrollableBackendIds, scrollableElementsFunction } from './observation-cdp';
 
 /**
  * Browser-side functions to detect scrollable elements
@@ -12,88 +13,13 @@ import type { CDPSession } from '@/cdp';
  */
 export const scrollableDetectionScript = `
 /**
- * Tests if an element can actually scroll
- * by attempting a scroll and checking if scrollTop changes
- */
-function canElementScroll(elem) {
-  if (typeof elem.scrollTo !== 'function') {
-    return false;
-  }
-
-  try {
-    const originalTop = elem.scrollTop;
-
-    // Try to scroll
-    elem.scrollTo({
-      top: originalTop + 100,
-      left: 0,
-      behavior: 'instant',
-    });
-
-    // If scrollTop never changed, it's not scrollable
-    if (elem.scrollTop === originalTop) {
-      return false;
-    }
-
-    // Scroll back to original position
-    elem.scrollTo({
-      top: originalTop,
-      left: 0,
-      behavior: 'instant',
-    });
-
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
-/**
  * Finds and returns a list of scrollable elements on the page,
  * ordered from the element with the largest scrollHeight to the smallest.
  *
  * @param topN Optional maximum number of scrollable elements to return
  * @returns Array of scrollable HTMLElements sorted by descending scrollHeight
  */
-function getScrollableElements(topN) {
-  // Get the root <html> element
-  const docEl = document.documentElement;
-
-  // Initialize array to hold all scrollable elements
-  // Always include the root <html> element as a fallback
-  const scrollableElements = [docEl];
-
-  // Scan all elements to find potential scrollable containers
-  const allElements = document.querySelectorAll('*');
-  for (const elem of allElements) {
-    const style = window.getComputedStyle(elem);
-    const overflowY = style.overflowY;
-
-    const isPotentiallyScrollable =
-      overflowY === 'auto' ||
-      overflowY === 'scroll' ||
-      overflowY === 'overlay';
-
-    if (isPotentiallyScrollable) {
-      const candidateScrollDiff = elem.scrollHeight - elem.clientHeight;
-      // Only consider if it has extra scrollable content and can truly scroll
-      if (candidateScrollDiff > 0 && canElementScroll(elem)) {
-        scrollableElements.push(elem);
-      }
-    }
-  }
-
-  // Sort scrollable elements from largest scrollHeight to smallest
-  scrollableElements.sort((a, b) => b.scrollHeight - a.scrollHeight);
-
-  // If a topN limit is specified, return only the first topN elements
-  if (topN !== undefined) {
-    return scrollableElements.slice(0, topN);
-  }
-
-  // Return all found scrollable elements
-  return scrollableElements;
-}
+${scrollableElementsFunction}
 
 /**
  * Generate XPath for an element
@@ -194,58 +120,13 @@ export async function getScrollableElementXpaths(
  * This is called during accessibility tree extraction to mark scrollable elements
  */
 export async function findScrollableElementIds(
-  pageOrFrame: Page | Frame,
-  client: CDPSession
+  _pageOrFrame: Page | Frame,
+  client: CDPSession,
+  signal?: AbortSignal,
 ): Promise<Set<number>> {
-  try {
-    // Get XPaths of scrollable elements
-    const xpaths = await getScrollableElementXpaths(pageOrFrame);
-
-    const backendIds = new Set<number>();
-
-    // Resolve each XPath to a backend node ID
-    for (const xpath of xpaths) {
-      if (!xpath) continue;
-
-      try {
-        // Evaluate XPath to get object ID
-        const { result } = (await client.send('Runtime.evaluate', {
-          expression: `
-            (function() {
-              const result = document.evaluate(
-                ${JSON.stringify(xpath)},
-                document.documentElement,
-                null,
-                XPathResult.FIRST_ORDERED_NODE_TYPE,
-                null
-              );
-              return result.singleNodeValue;
-            })()
-          `,
-          returnByValue: false,
-        })) as { result: { objectId?: string } };
-
-        if (result.objectId) {
-          // Get backend node ID from object ID
-          const { node } = (await client.send('DOM.describeNode', {
-            objectId: result.objectId,
-          })) as { node: { backendNodeId?: number } };
-
-          if (node?.backendNodeId) {
-            backendIds.add(node.backendNodeId);
-          }
-        }
-      } catch (error) {
-        // Silently ignore errors for individual elements
-        console.warn(`Error resolving XPath ${xpath}:`, error);
-      }
-    }
-
-    return backendIds;
-  } catch (error) {
-    console.error('Error finding scrollable element IDs:', error);
-    return new Set();
-  }
+  // A missing node is handled by the resolver; transport/cleanup failures
+  // must reach the provider instead of masquerading as an empty result.
+  return resolveScrollableBackendIds(client, signal);
 }
 
 /**
