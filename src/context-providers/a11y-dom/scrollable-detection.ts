@@ -105,8 +105,10 @@ export async function getScrollableElementXpaths(
 ): Promise<string[]> {
   try {
     const xpaths = await pageOrFrame.evaluate((n) => {
-      // @ts-ignore - function injected via script
-      return window.__hyperagent_getScrollableElementXpaths?.(n) ?? [];
+      const target = window as Window & {
+        __hyperagent_getScrollableElementXpaths?: (limit?: number) => string[];
+      };
+      return target.__hyperagent_getScrollableElementXpaths?.(n) ?? [];
     }, topN);
     return xpaths;
   } catch (error) {
@@ -120,10 +122,14 @@ export async function getScrollableElementXpaths(
  * This is called during accessibility tree extraction to mark scrollable elements
  */
 export async function findScrollableElementIds(
-  _pageOrFrame: Page | Frame,
+  pageOrFrame: Page | Frame,
   client: CDPSession,
   signal?: AbortSignal,
 ): Promise<Set<number>> {
+  const unavailable = "isClosed" in pageOrFrame
+    ? pageOrFrame.isClosed()
+    : pageOrFrame.isDetached();
+  if (unavailable) throw new Error("Cannot observe a closed page or detached frame");
   // A missing node is handled by the resolver; transport/cleanup failures
   // must reach the provider instead of masquerading as an empty result.
   return resolveScrollableBackendIds(client, signal);

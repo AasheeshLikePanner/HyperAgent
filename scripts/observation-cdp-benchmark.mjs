@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -11,20 +11,85 @@ const { annotateIframeBoundingBoxes, resolveScrollableBackendIds } = require('..
 
 // Standalone benchmark: Node 22+, Chromium installed locally. Run `yarn build` first, then `node scripts/observation-cdp-benchmark.mjs`.
 const dir = await mkdtemp(join(tmpdir(),'hyperagent-cdp-'));
-const browser = spawn(process.env.CHROMIUM_PATH || '/usr/bin/chromium', ['--headless','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-port=0',`--user-data-dir=${dir}`,'about:blank'], {stdio:['ignore','ignore','pipe']});
+const browser = spawn(process.env.CHROMIUM_PATH || '/usr/bin/chromium', [
+  '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+  '--no-default-browser-check', '--disable-background-networking',
+  '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  `--user-data-dir=${dir}`, 'about:blank',
+], {stdio: ['ignore', 'ignore', 'pipe']});
 let socket;
+let startupError;
+let browserLogs = '';
+browser.on('error', error => { startupError = error; });
+browser.stderr.on('data', chunk => { browserLogs = (browserLogs + chunk).slice(-16_384); });
+function deadline(promise, ms, label) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+async function findPageEndpoint() {
+  const stop = performance.now() + 60_000;
+  while (performance.now() < stop) {
+    if (startupError) throw startupError;
+    if (browser.exitCode !== null || browser.signalCode !== null) {
+      throw new Error(`Chromium exited before startup: ${browserLogs}`);
+    }
+    try {
+      // Chromium writes this file when an ephemeral debugging port is ready.
+      const [port] = (await readFile(join(dir, 'DevToolsActivePort'), 'utf8')).split('\n');
+      if (/^\d+$/.test(port)) {
+        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {signal: AbortSignal.timeout(2_000)});
+        if (response.ok) {
+          const pages = await response.json();
+          const page = pages.find(target => target.type === 'page');
+          if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl;
+        }
+      }
+    } catch (error) {
+      // A missing port file or transient loopback connection means startup is not complete.
+      if (error?.code !== 'ENOENT' && error?.name !== 'TypeError' && error?.name !== 'TimeoutError') throw error;
+    }
+    await sleep(100);
+  }
+  throw new Error(`Chromium debugging endpoint not ready after 60s: ${browserLogs}`);
+}
 try {
-  const endpoint = await new Promise((resolve,reject)=> {
-    let logs=''; const timer=setTimeout(()=>reject(new Error(logs)),10000);
-    browser.stderr.on('data',b=>{logs+=b;const m=logs.match(/DevTools listening on (ws:\/\/[^\s]+)/);if(m){clearTimeout(timer);resolve(m[1]);}});
-    browser.once('error',reject);
+  socket = new WebSocket(await findPageEndpoint());
+  await deadline(new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, {once: true});
+    socket.addEventListener('error', reject, {once: true});
+  }), 10_000, 'CDP websocket connection');
+  let sequence = 0;
+  const pending = new Map();
+  socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    clearTimeout(request.timer);
+    if (message.error) request.reject(new Error(message.error.message));
+    else request.resolve(message.result);
   });
-  const pages = await (await fetch(endpoint.replace('ws:','http:').replace(/\/devtools\/browser\/.*/, '/json/list'))).json();
-  socket=new WebSocket(pages.find(p=>p.type==='page').webSocketDebuggerUrl);
-  await new Promise((r,j)=>{socket.addEventListener('open',r,{once:true});socket.addEventListener('error',j,{once:true});});
-  let sequence=0; const pending=new Map();
-  socket.addEventListener('message',e=>{const m=JSON.parse(e.data);if(!m.id)return;const p=pending.get(m.id);if(!p)return;pending.delete(m.id);m.error?p.reject(new Error(m.error.message)):p.resolve(m.result);});
-  const raw={send(method,params={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));});}};
+  socket.addEventListener('close', () => {
+    for (const request of pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(new Error('CDP websocket closed'));
+    }
+    pending.clear();
+  });
+  const raw = {send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP ${method} timed out`));
+      }, 15_000);
+      pending.set(id, {resolve, reject, timer});
+      try { socket.send(JSON.stringify({id, method, params})); }
+      catch (error) { pending.delete(id); clearTimeout(timer); reject(error); }
+    });
+  }};
   const wrap=(latency=0)=>{let calls=0,active=0,peak=0;return {get stats(){return {calls,peak};},async send(m,p){calls++;active++;peak=Math.max(peak,active);try{const r=await raw.send(m,p);if(latency)await sleep(latency);return r;}finally{active--;}}};};
   const evaluate=async expression=>{const response=await raw.send('Runtime.evaluate',{expression,returnByValue:true});assert.ok(!response.exceptionDetails,JSON.stringify(response.exceptionDetails));return response.result.value;};
   await raw.send('DOM.enable');
@@ -61,7 +126,7 @@ try {
   }};
   const controller=new AbortController();
   const aborted=assert.rejects(resolveScrollableBackendIds(abortSession,controller.signal),/browser abort/);
-  await started;controller.abort(new Error('browser abort'));resume();await aborted;
+  await deadline(started, 15_000, "cancellation fixture");controller.abort(new Error('browser abort'));resume();await aborted;
   assert.equal(describes,8);assert.equal(abortReleases,1);assert.equal(activeDescriptions,0);
   for(const handle of abortHandles)await assert.rejects(raw.send('Runtime.getProperties',{objectId:handle}));
   assert.equal((await resolveScrollableBackendIds(raw)).size,33);
@@ -92,7 +157,7 @@ try {
     return response;
   }};
   const navigationResult=assert.rejects(resolveScrollableBackendIds(navigationSession),/invalidated by navigation/);
-  await allDescriptions;
+  await deadline(allDescriptions, 15_000, "navigation fixture");
   const oldLoader=(await raw.send('Page.getFrameTree')).frameTree.frame.loaderId;
   // Reload the disposable about:blank fixture; no external page or data URL.
   await raw.send('Page.reload');
@@ -180,4 +245,13 @@ try {
   }
   console.log(JSON.stringify(results,null,2));
   }
-} finally {socket?.close();browser.kill();await new Promise(r=>browser.once('exit',r));await rm(dir,{recursive:true,force:true});}
+ } finally {
+  socket?.close();
+  if (browser.exitCode === null && browser.signalCode === null && !startupError) {
+    const exited = new Promise(resolve => browser.once('exit', resolve));
+    browser.kill();
+    try { await deadline(exited, 5_000, 'Chromium shutdown'); }
+    catch (error) { browser.kill('SIGKILL'); await deadline(exited, 5_000, 'Chromium forced shutdown'); }
+  }
+  await rm(dir, {recursive: true, force: true});
+}
