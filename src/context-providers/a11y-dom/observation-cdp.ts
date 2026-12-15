@@ -263,6 +263,24 @@ export async function annotateIframeBoundingBoxes(
   }, signal);
 }
 
+/** Fetch complete AX trees for same-process frames using one shared command budget. */
+export async function fetchFrameAXTrees<T>(
+  session: CDPSession,
+  frameIds: readonly string[],
+): Promise<Map<string, T[]>> {
+  return withObservationSession(session, async (send) => {
+    const results = new Map<string, T[]>();
+    await forEachBounded([...new Set(frameIds)], async (frameId) => {
+      const { nodes } = await send<{ nodes: T[] }>(
+        "Accessibility.getFullAXTree",
+        { frameId },
+      );
+      results.set(frameId, nodes);
+    });
+    return results;
+  });
+}
+
 /** Browser-side, read-only scan. Executed in an isolated world for observation. */
 export const scrollableElementsFunction = `function getScrollableElements(topN) {
   // Get the root <html> element
@@ -378,28 +396,27 @@ export async function resolveScrollableBackendIds(
       if (latest.frame.id !== frame.id || latest.frame.loaderId !== frame.loaderId) {
         throw new Error("DOM capture invalidated by navigation during scrollable element resolution");
       }
-      return ids;
     } catch (error) {
       failure = { error };
-      throw error;
-    } finally {
-      // Release only after all dispatched work has settled. Never report a
-      // successful observation when resource cleanup itself failed.
-      if (groupMayExist) {
-        try {
-          await cleanupSend("Runtime.releaseObjectGroup", { objectGroup: group });
-        } catch (cleanupError) {
-          if (failure?.error === cleanupError) throw cleanupError;
-          if (failure || signal?.aborted) {
-            throw new AggregateError(
-              [failure ? failure.error : signal?.reason, cleanupError],
-              "Observation and remote object cleanup failed",
-            );
-          }
-          throw cleanupError;
-        }
-      }
-      signal?.throwIfAborted();
     }
+    // Release only after all dispatched work has settled. Handle cleanup
+    // outside finally so the original failure is never accidentally replaced.
+    if (groupMayExist) {
+      try {
+        await cleanupSend("Runtime.releaseObjectGroup", { objectGroup: group });
+      } catch (cleanupError) {
+        if (failure?.error === cleanupError) throw cleanupError;
+        if (failure || signal?.aborted) {
+          throw new AggregateError(
+            [failure ? failure.error : signal?.reason, cleanupError],
+            "Observation and remote object cleanup failed",
+          );
+        }
+        throw cleanupError;
+      }
+    }
+    if (failure) throw failure.error;
+    signal?.throwIfAborted();
+    return ids;
   }, signal);
 }

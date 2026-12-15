@@ -31,12 +31,14 @@ test('real browser provider preserves identity, invalidates on navigation and em
     assert.equal(domSnapshotCache.get(page), first);
     await page.reload({waitUntil: 'domcontentloaded'});
     assert.equal(domSnapshotCache.get(page), null);
-    await page.setContent('<button>Replacement control</button><iframe srcdoc="<button>Frame control</button>"></iframe>');
-    await page.frameLocator('iframe').getByRole('button', {name: 'Frame control'}).waitFor({state: 'attached'});
+    await page.setContent('<button>Replacement control</button><iframe srcdoc="<div><section><button>Frame control</button></section></div>"></iframe><iframe srcdoc="<div><section><button>Sibling control</button></section></div>"></iframe>');
+    await page.frameLocator('iframe').first().getByRole('button', {name: 'Frame control'}).waitFor({state: 'attached'});
     const fresh = await getA11yDOM(page, false, false, undefined, {useCache: true});
     assertElement(fresh, 'Replacement control');
     const frameId = assertElement(fresh, 'Frame control');
     assert.ok(!frameId.startsWith('0-'), 'iframe element must have its own frame index');
+    const siblingId = assertElement(fresh, 'Sibling control');
+    assert.notEqual(frameId.split('-')[0], siblingId.split('-')[0], 'siblings must not share frame IDs');
     assert.ok(![...fresh.elements.values()].some(node => node.name === 'Primary control'));
     const cachedText = fresh.domState;
     const chunks = [];
@@ -47,7 +49,8 @@ test('real browser provider preserves identity, invalidates on navigation and em
     });
     assertElement(streamed, 'Replacement control');
     assertElement(streamed, 'Frame control');
-    assert.ok(chunks.length >= 2, 'streaming observation must emit main and iframe chunks even when a snapshot is cached');
+    assertElement(streamed, 'Sibling control');
+    assert.ok(chunks.length >= 3, 'streaming observation must emit main and iframe chunks even when a snapshot is cached');
     assert.deepEqual(chunks.map(chunk => chunk.order).sort((a, b) => a - b), chunks.map((_, i) => i));
     assert.equal(fresh.domState, cachedText, 'streaming must not mutate the shared snapshot');
   } finally {

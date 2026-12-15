@@ -132,7 +132,6 @@ export async function captureDOMState(
       if (isPlaceholderSnapshot(snapshot)) {
         lastError = new Error(snapshot.domState);
       } else {
-        const domDuration = performance.now() - domFetchStart;
         logPerf(debug, `[Perf][captureDOMState] success (attempt ${attempt + 1})`, domFetchStart);
         
         // Do not mutate a snapshot shared with another observation.

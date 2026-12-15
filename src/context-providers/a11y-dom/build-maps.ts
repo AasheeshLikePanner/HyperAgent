@@ -191,7 +191,7 @@ export async function buildBackendIdMaps(
         // Try to get CDP frameId (typically undefined for same-origin iframes)
         // Same-origin iframes usually don't have a frameId in the DOM.getDocument response
         // because they're pierced inline. We'll match by backendNodeId later in syncFrameContextManager.
-        const cdpFrameId = node.contentDocument.frameId;
+        const cdpFrameId = node.frameId ?? node.contentDocument.frameId;
         if (debug && !cdpFrameId) {
           console.log(
             `[DOM] Same-origin iframe without frameId (expected) - will match by backendNodeId=${node.backendNodeId}`

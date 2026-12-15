@@ -28,7 +28,7 @@ import { renderA11yOverlay } from "./visual-overlay";
 import { getCDPClient, getOrCreateFrameContextManager } from "@/cdp";
 import type { CDPClient, CDPSession } from "@/cdp";
 import { domSnapshotCache } from "./dom-cache";
-import { assertObservationSessionHealthy, ObservationSessionTimeoutError } from "./observation-cdp";
+import { assertObservationSessionHealthy, fetchFrameAXTrees, ObservationSessionTimeoutError } from "./observation-cdp";
 import { PerformanceTracker } from "./performance";
 import { getDebugOptions } from "@/debug/options";
 
@@ -474,7 +474,18 @@ async function fetchIframeAXTrees(
     }
   }
 
-  // Process same-origin iframes in parallel for better performance
+  // The iframe owner carries the CDP frame ID. Fall back to the tracked
+  // owner identity, never to URL matching (siblings can share a URL).
+  const frameIdByIndex = new Map<number, string>();
+  for (const [index, info] of sameOriginFrames) {
+    const frameId = info.frameId ?? info.cdpFrameId ??
+      (info.iframeBackendNodeId === undefined ? undefined :
+        frameContextManager.getFrameByBackendNodeId(info.iframeBackendNodeId)?.frameId);
+    if (frameId) frameIdByIndex.set(index, frameId);
+  }
+  const completeTrees = await fetchFrameAXTrees<AXNode>(
+    client, [...frameIdByIndex.values()],
+  );
   const sameOriginPromises = sameOriginFrames.map(
     async ([frameIndex, frameInfo]) => {
       const { contentDocumentBackendNodeId, src } = frameInfo;
@@ -489,12 +500,13 @@ async function fetchIframeAXTrees(
           );
         }
 
-        const result = (await client.send("Accessibility.getPartialAXTree", {
-          backendNodeId: contentDocumentBackendNodeId,
-          fetchRelatives: true,
-        })) as { nodes: AXNode[] };
-
-        let iframeNodes = result.nodes;
+        // getPartialAXTree only returns a small neighborhood around the
+        // document node, not its full descendants. Use the frame-scoped tree.
+        const frameId = frameIdByIndex.get(frameIndex);
+        if (!frameId) {
+          throw new Error(`Missing CDP frame identity for frame ${frameIndex}`);
+        }
+        let iframeNodes = completeTrees.get(frameId) ?? [];
 
         if (!hasInteractiveElements(iframeNodes)) {
           const domFallbackNodes = createDOMFallbackNodes(
