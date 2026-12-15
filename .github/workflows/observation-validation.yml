@@ -1,0 +1,53 @@
+name: Browser observation validation
+on:
+  push:
+    branches:
+      - ci/secure-browser-observation
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: upstream
+            ref: a7ec1f45e2f7b99ea505218b0516d156da7597b5
+          - name: candidate
+            ref: 2b87e430e62e6130a9e22e44ba61673ae7e5eac6
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install locked dependencies
+        id: install
+        run: |
+          corepack enable
+          corepack prepare yarn@1.22.22 --activate
+          yarn --version
+          yarn install --frozen-lockfile
+      - name: Compile repository
+        id: build
+        run: yarn build
+      - name: Existing lint
+        if: always() && steps.install.outcome == 'success'
+        run: yarn lint
+      - name: Existing test suite
+        if: always() && steps.install.outcome == 'success'
+        run: yarn test --runInBand
+      - name: Observation regression tests
+        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+        run: node --test scripts/observation-concurrency.test.mjs scripts/dom-cache-concurrency.test.mjs
+      - name: Real Chromium synthetic benchmark
+        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROMIUM_PATH"
+          node scripts/observation-cdp-benchmark.mjs
