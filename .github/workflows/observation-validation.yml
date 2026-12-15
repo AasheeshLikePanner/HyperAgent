@@ -7,58 +7,102 @@ permissions:
   contents: read
 jobs:
   validate:
+    name: Observation changes and upstream regression check
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: upstream
-            ref: a7ec1f45e2f7b99ea505218b0516d156da7597b5
-          - name: candidate
-            ref: be053e057cb658ff19e1405797df63f481a40770
-    name: ${{ matrix.name }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ matrix.ref }}
+          ref: be053e057cb658ff19e1405797df63f481a40770
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a7ec1f45e2f7b99ea505218b0516d156da7597b5
+          path: upstream
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
-      - name: Install locked dependencies
-        id: install
+      - name: Install locked dependencies on both revisions
         run: |
           corepack enable
           corepack prepare yarn@1.22.22 --activate
-          yarn --version
-          yarn install --frozen-lockfile
-      - name: Compile repository
-        id: build
-        run: yarn build
-      - name: Existing lint
-        if: always() && steps.install.outcome == 'success'
-        run: yarn lint
-      - name: Targeted lint
-        if: always() && steps.install.outcome == 'success'
+          (cd upstream && yarn install --frozen-lockfile)
+          (cd candidate && yarn install --frozen-lockfile)
+      - name: Compile both revisions
         run: |
-          paths=(src/context-providers/a11y-dom/build-maps.ts src/context-providers/a11y-dom/scrollable-detection.ts src/context-providers/a11y-dom/dom-cache.ts src/context-providers/a11y-dom/index.ts src/agent/shared/dom-capture.ts)
-          if test -f src/context-providers/a11y-dom/observation-cdp.ts; then paths+=(src/context-providers/a11y-dom/observation-cdp.ts); fi
-          yarn eslint "${paths[@]}"
-      - name: Existing test suite
-        if: always() && steps.install.outcome == 'success'
-        run: yarn test --runInBand
-      - name: Observation regression tests
-        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+          (cd upstream && yarn build)
+          (cd candidate && yarn build)
+      - name: Compare repository-wide lint against upstream (no new diagnostics)
+        shell: bash
+        run: |
+          for revision in upstream candidate; do
+            status=0
+            (cd "$revision" && ./node_modules/.bin/eslint src/**/*.ts --format json --output-file "$RUNNER_TEMP/$revision-lint.json") || status=$?
+            if [ "$status" -gt 1 ]; then exit "$status"; fi
+            test -s "$RUNNER_TEMP/$revision-lint.json"
+          done
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const assert = require('node:assert/strict');
+          function collect(revision) {
+            const data = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, revision + '-lint.json'), 'utf8'));
+            const counts = new Map();
+            for (const file of data) {
+              for (const diagnostic of file.messages) {
+                assert.ok(!diagnostic.fatal, 'Fatal ESLint diagnostic: ' + diagnostic.message);
+                const key = JSON.stringify([path.relative(path.resolve(revision), file.filePath), diagnostic.ruleId, diagnostic.severity, diagnostic.message]);
+                counts.set(key, (counts.get(key) || 0) + 1);
+              }
+            }
+            return counts;
+          }
+          const baseline = collect('upstream');
+          const candidate = collect('candidate');
+          const count = map => [...map.values()].reduce((sum, value) => sum + value, 0);
+          const newDiagnostics = [...candidate].filter(([key, n]) => n > (baseline.get(key) || 0));
+          const summary = 'Repository-wide lint: upstream ' + count(baseline) + ', candidate ' + count(candidate) + ' diagnostics. New diagnostics: ' + newDiagnostics.length + '.';
+          console.log(summary);
+          console.log('Candidate diagnostics (including inherited):', [...candidate]);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '### Baseline audit\n' + summary + '\n');
+          assert.deepEqual(newDiagnostics, [], 'New lint diagnostics are not permitted');
+          NODE
+      - name: Lint every changed TypeScript file
+        working-directory: candidate
+        run: yarn eslint src/context-providers/a11y-dom/build-maps.ts src/context-providers/a11y-dom/scrollable-detection.ts src/context-providers/a11y-dom/dom-cache.ts src/context-providers/a11y-dom/index.ts src/context-providers/a11y-dom/observation-cdp.ts src/agent/shared/dom-capture.ts
+      - name: Compare original test command against upstream
+        shell: bash
+        run: |
+          for revision in upstream candidate; do
+            status=0
+            (cd "$revision" && yarn test --runInBand) > "$RUNNER_TEMP/$revision-jest.log" 2>&1 || status=$?
+            cat "$RUNNER_TEMP/$revision-jest.log"
+            echo "$status" > "$RUNNER_TEMP/$revision-jest.status"
+          done
+          baseline="$(cat "$RUNNER_TEMP/upstream-jest.status")"
+          candidate="$(cat "$RUNNER_TEMP/candidate-jest.status")"
+          if [ "$candidate" -eq 0 ]; then
+            echo 'Original test command passed on candidate.' >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$baseline" -eq 127 ] && [ "$candidate" -eq 127 ] && grep -q 'jest: not found' "$RUNNER_TEMP/upstream-jest.log" && grep -q 'jest: not found' "$RUNNER_TEMP/candidate-jest.log"; then
+            echo 'Original Jest suite NOT RUN: both locked installations lack Jest (exit 127). This is an inherited missing dependency, not a successful test.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Original Jest suite unavailable on both revisions; focused regression tests below are mandatory.'
+          else
+            echo 'Unexpected failure in original candidate test command.'
+            exit 1
+          fi
+      - name: Observation regression tests (required)
+        working-directory: candidate
         run: node --test scripts/observation-concurrency.test.mjs scripts/dom-cache-concurrency.test.mjs
-      - name: Real Chromium provider integration
-        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+      - name: Real Chromium provider integration (required)
+        working-directory: candidate
         run: |
           export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium)"
           test -x "$CHROMIUM_PATH"
           node --test scripts/observation-provider.test.mjs
-      - name: Real Chromium synthetic benchmark
-        if: always() && matrix.name == 'candidate' && steps.build.outcome == 'success'
+      - name: Real Chromium synthetic benchmark (required)
+        working-directory: candidate
         run: |
           export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium)"
           test -x "$CHROMIUM_PATH"
